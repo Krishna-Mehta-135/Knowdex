@@ -119,6 +119,7 @@ services:
       GEMINI_MODEL: fake-gemini
       KNOWDEX_BENCH: '1'
       KNOWDEX_COALESCE_INTERVAL_MS: '${KNOWDEX_COALESCE_INTERVAL_MS:-16}'
+      KNOWDEX_COALESCE_LEADING_EDGE: '${KNOWDEX_COALESCE_LEADING_EDGE:-0}'
     depends_on:
       redis-bench:
         condition: service_healthy

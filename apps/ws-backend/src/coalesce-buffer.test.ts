@@ -5,6 +5,7 @@ import * as Y from "yjs";
 import {
   CoalesceBufferManager,
   readCoalesceIntervalMs,
+  readLeadingEdge,
 } from "./coalesce-buffer.js";
 
 const wait = (milliseconds: number): Promise<void> =>
@@ -84,5 +85,53 @@ describe("CoalesceBufferManager", () => {
 
     assert.equal(broadcasts.length, 1);
     assert.equal(document.getText("body").toString().length, 2);
+  });
+});
+
+describe("leading-edge coalescing", () => {
+  const doc = "doc";
+
+  function createLeading(intervalMs: number) {
+    const broadcasts: Uint8Array[] = [];
+    const manager = new CoalesceBufferManager(
+      { applyUpdate: async () => ({ ok: true as const }) },
+      {
+        broadcast: async (_docId: string, merged: Uint8Array) => {
+          broadcasts.push(merged);
+        },
+      },
+      { publish: () => undefined },
+      intervalMs,
+      true,
+    );
+    return { broadcasts, manager };
+  }
+
+  it("sends an isolated update without waiting for the window", async () => {
+    const { broadcasts, manager } = createLeading(200);
+
+    manager.enqueueUpdate(doc, update("a"));
+    await wait(20);
+
+    assert.equal(broadcasts.length, 1);
+  });
+
+  it("batches the updates that follow within the window", async () => {
+    const { broadcasts, manager } = createLeading(60);
+
+    manager.enqueueUpdate(doc, update("a"));
+    await wait(5);
+    manager.enqueueUpdate(doc, update("b"));
+    manager.enqueueUpdate(doc, update("c"));
+    await wait(5);
+    assert.equal(broadcasts.length, 1);
+
+    await wait(100);
+    assert.equal(broadcasts.length, 2);
+  });
+
+  it("is off unless enabled", () => {
+    assert.equal(readLeadingEdge({}), false);
+    assert.equal(readLeadingEdge({ KNOWDEX_COALESCE_LEADING_EDGE: "1" }), true);
   });
 });
