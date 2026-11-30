@@ -25,6 +25,8 @@ import { CoalesceBufferManager } from "./coalesce-buffer.js";
 import { RoomManager, type ConnectionContext } from "./room-manager.js";
 import { RedisTransport } from "./redis-transport.js";
 import { TokenBucket } from "./token-bucket.js";
+import { Redis } from "ioredis";
+import { RedisAILimiter } from "./ai-limiter.js";
 import { SecurityMiddleware } from "./security-middleware.js";
 import { InsertPosition } from "@repo/types";
 
@@ -68,8 +70,6 @@ const documentManager = new DocumentManager({
   },
 });
 
-const aiService = new GeminiAIService(documentManager);
-
 type AuthResult =
   | { success: true; userId: string; docId: string }
   | { success: false; reason: string; httpCode: 401 | 403 };
@@ -102,6 +102,20 @@ const redisConfig = process.env.REDIS_HOST
   : (process.env.REDIS_URL ?? "redis://localhost:6379");
 
 const redisTransport = new RedisTransport(redisConfig, loggerInstance);
+
+// A separate client that fails fast; the Pub/Sub clients queue while offline.
+const limiterOptions = { maxRetriesPerRequest: 1, commandTimeout: 500 };
+const limiterRedis =
+  typeof redisConfig === "string"
+    ? new Redis(redisConfig, limiterOptions)
+    : new Redis({ ...redisConfig, ...limiterOptions });
+limiterRedis.on("error", (error) => {
+  loggerInstance.warn({ error: String(error) }, "ai-limiter:redis-error");
+});
+const aiService = new GeminiAIService(
+  documentManager,
+  new RedisAILimiter(limiterRedis, loggerInstance),
+);
 const roomManager = new RoomManager(documentManager, loggerInstance);
 const coalesceManager = new CoalesceBufferManager(
   documentManager,
