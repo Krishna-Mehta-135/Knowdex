@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { type AILimiter, MemoryAILimiter } from "./ai-limiter.js";
 import { DocumentManager } from "./document-manager.js";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { AIWritingRequest, AIChunk } from "@repo/types";
@@ -15,11 +17,13 @@ export class GeminiAIService implements AIService {
   private readonly documentManager: DocumentManager;
   private readonly genAI: GoogleGenerativeAI;
 
-  // Concurrency tracking (rate limiting)
-  private readonly docActiveRequests = new Map<string, number>();
-  private readonly userActiveRequests = new Map<string, number>();
+  private readonly limiter: AILimiter;
 
-  public constructor(documentManager: DocumentManager) {
+  public constructor(
+    documentManager: DocumentManager,
+    limiter: AILimiter = new MemoryAILimiter(),
+  ) {
+    this.limiter = limiter;
     this.documentManager = documentManager;
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
@@ -41,19 +45,13 @@ export class GeminiAIService implements AIService {
   public async *startWriting(
     request: AIWritingRequest,
   ): AsyncGenerator<AIChunk> {
-    // 1. Rate Limiting Checks
-    const docCount = this.docActiveRequests.get(request.docId) ?? 0;
-    if (docCount >= 1) {
-      throw new Error("RATE_LIMITED: Max 1 concurrent AI request per document");
-    }
-
-    const userCount = this.userActiveRequests.get(request.userId) ?? 0;
-    if (userCount >= 3) {
-      throw new Error("RATE_LIMITED: Max 3 concurrent AI requests per user");
-    }
-
-    this.docActiveRequests.set(request.docId, docCount + 1);
-    this.userActiveRequests.set(request.userId, userCount + 1);
+    // 1. Concurrency limits
+    // The request id comes from the client, so the lease needs its own id.
+    const release = await this.limiter.acquire(
+      request.docId,
+      request.userId,
+      randomUUID(),
+    );
 
     const controller = new AbortController();
     this.activeStreams.set(request.requestId, controller);
@@ -134,17 +132,22 @@ export class GeminiAIService implements AIService {
         for (const fast of [true, false]) {
           try {
             result = await this.genAI
-              .getGenerativeModel({
-                model: name,
-                systemInstruction,
-                ...(fast && {
-                  generationConfig: {
-                    thinkingConfig: { thinkingBudget: 0 },
-                  } as Record<string, unknown>,
-                }),
-              }, {
-                ...(process.env.GEMINI_BASE_URL && { baseUrl: process.env.GEMINI_BASE_URL }),
-              })
+              .getGenerativeModel(
+                {
+                  model: name,
+                  systemInstruction,
+                  ...(fast && {
+                    generationConfig: {
+                      thinkingConfig: { thinkingBudget: 0 },
+                    } as Record<string, unknown>,
+                  }),
+                },
+                {
+                  ...(process.env.GEMINI_BASE_URL && {
+                    baseUrl: process.env.GEMINI_BASE_URL,
+                  }),
+                },
+              )
               .generateContentStream(prompt, { signal: controller.signal });
             modelCooldownUntil.delete(name);
             break;
@@ -248,20 +251,7 @@ export class GeminiAIService implements AIService {
       }
     } finally {
       this.activeStreams.delete(request.requestId);
-
-      const finalDocCount = this.docActiveRequests.get(request.docId) ?? 1;
-      if (finalDocCount <= 1) {
-        this.docActiveRequests.delete(request.docId);
-      } else {
-        this.docActiveRequests.set(request.docId, finalDocCount - 1);
-      }
-
-      const finalUserCount = this.userActiveRequests.get(request.userId) ?? 1;
-      if (finalUserCount <= 1) {
-        this.userActiveRequests.delete(request.userId);
-      } else {
-        this.userActiveRequests.set(request.userId, finalUserCount - 1);
-      }
+      await release();
     }
   }
 }
