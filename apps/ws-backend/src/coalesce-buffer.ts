@@ -45,6 +45,14 @@ export function readCoalesceIntervalMs(
   return intervalMs;
 }
 /**
+ * When enabled, an update to a quiet document is sent at once and only the
+ * updates that follow within the window are batched. Off by default.
+ */
+export function readLeadingEdge(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.KNOWDEX_COALESCE_LEADING_EDGE === "1";
+}
+
+/**
  * Per-document broadcast rate limit.
  * Capacity: 200 messages burst, Refill: 200/s.
  * This prevents a single room from saturating the event loop/network
@@ -66,17 +74,21 @@ export class CoalesceBufferManager {
   private roomManager: UpdateBroadcaster;
   private redisTransport: UpdatePublisher;
   private intervalMs: number;
+  private leadingEdge: boolean;
+  private lastFlushAt = new Map<string, number>();
 
   constructor(
     documentManager: DocumentUpdater,
     roomManager: UpdateBroadcaster,
     redisTransport: UpdatePublisher,
     intervalMs = readCoalesceIntervalMs(),
+    leadingEdge = readLeadingEdge(),
   ) {
     this.documentManager = documentManager;
     this.roomManager = roomManager;
     this.redisTransport = redisTransport;
     this.intervalMs = intervalMs;
+    this.leadingEdge = leadingEdge;
   }
 
   public getIntervalMs(): number {
@@ -109,9 +121,14 @@ export class CoalesceBufferManager {
     if (this.intervalMs === 0) {
       void this.flushBuffer(docId);
     } else if (!buffer.flushTimer) {
-      buffer.flushTimer = setTimeout(() => {
+      const delay = this.delayFor(docId);
+      if (delay === 0) {
         void this.flushBuffer(docId);
-      }, this.intervalMs);
+      } else {
+        buffer.flushTimer = setTimeout(() => {
+          void this.flushBuffer(docId);
+        }, delay);
+      }
     }
   }
 
@@ -151,6 +168,14 @@ export class CoalesceBufferManager {
     });
 
     await this.roomManager.broadcast(docId, encodedMsg);
+  }
+
+  /** Milliseconds to hold the next update for this document. */
+  private delayFor(docId: string): number {
+    if (!this.leadingEdge) return this.intervalMs;
+    const last = this.lastFlushAt.get(docId);
+    if (last === undefined) return 0;
+    return Math.max(0, last + this.intervalMs - Date.now());
   }
 
   private getDocBucket(docId: string): TokenBucket {
@@ -193,6 +218,7 @@ export class CoalesceBufferManager {
     buffer.updates = [];
     buffer.senders = new Set<string>();
     buffer.flushTimer = null;
+    this.lastFlushAt.set(docId, Date.now());
 
     try {
       // 1. Merge updates into a single Y.js update using shared utility
